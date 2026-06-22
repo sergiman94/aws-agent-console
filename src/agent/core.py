@@ -1,8 +1,9 @@
-"""Main agent loop: receives queries, calls Claude with tools, executes tool calls."""
+"""Main agent loop: receives queries, calls LLM with tools, executes tool calls."""
 
 import os
-import anthropic
+import json
 import boto3
+from openai import OpenAI
 from dotenv import load_dotenv
 
 from src.agent.tools import ec2, s3, lambda_tool, cloudwatch, iam, cost
@@ -11,7 +12,10 @@ from src.agent.memory import ConversationMemory
 
 load_dotenv()
 
-client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+client = OpenAI(
+    api_key=os.getenv("GROQ_API_KEY"),
+    base_url="https://api.groq.com/openai/v1",
+)
 
 SYSTEM_PROMPT = """You are an AWS infrastructure assistant. You help users explore and understand their AWS environment using read-only queries.
 
@@ -29,7 +33,7 @@ When answering:
 class Agent:
     def __init__(self):
         self.memory = ConversationMemory()
-        self.model = "claude-sonnet-4-20250514"
+        self.model = "llama-3.3-70b-versatile"
         self._verify_aws()
 
     @staticmethod
@@ -48,36 +52,48 @@ class Agent:
         """Process a user message through the agent loop."""
         self.memory.add_user(user_message)
 
-        messages = self.memory.get_messages()
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.memory.get_messages()
         tools = get_tool_definitions()
 
         while True:
-            response = client.messages.create(
+            response = client.chat.completions.create(
                 model=self.model,
                 max_tokens=4096,
-                system=SYSTEM_PROMPT,
                 tools=tools,
                 messages=messages,
             )
 
-            if response.stop_reason == "tool_use":
-                messages.append({"role": "assistant", "content": response.content})
+            choice = response.choices[0]
 
-                tool_results = []
-                for block in response.content:
-                    if block.type == "tool_use":
-                        result = execute_tool(block.name, block.input)
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": result,
-                        })
+            if choice.finish_reason == "tool_calls" and choice.message.tool_calls:
+                # Serialize assistant message as dict for reliable re-submission
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": choice.message.content,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in choice.message.tool_calls
+                    ],
+                }
+                messages.append(assistant_msg)
 
-                messages.append({"role": "user", "content": tool_results})
+                for tool_call in choice.message.tool_calls:
+                    arguments = json.loads(tool_call.function.arguments)
+                    result = execute_tool(tool_call.function.name, arguments)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": result,
+                    })
 
             else:
-                text_parts = [block.text for block in response.content if block.type == "text"]
-                final_answer = "\n".join(text_parts)
-
-                self.memory.add_assistant(response.content)
+                final_answer = choice.message.content or ""
+                self.memory.add_assistant(final_answer)
                 return final_answer

@@ -1,4 +1,4 @@
-"""Tool registry that converts Python functions to Claude tool_use format."""
+"""Tool registry that converts Python functions to OpenAI function calling format."""
 
 from typing import Callable
 
@@ -11,12 +11,15 @@ def tool(name: str, description: str, parameters: dict):
     def decorator(func: Callable):
         _tools[name] = {
             "definition": {
-                "name": name,
-                "description": description,
-                "input_schema": {
-                    "type": "object",
-                    "properties": parameters,
-                    "required": [k for k in parameters],
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": parameters,
+                        "required": [k for k in parameters],
+                    },
                 },
             },
             "handler": func,
@@ -26,7 +29,7 @@ def tool(name: str, description: str, parameters: dict):
 
 
 def get_tool_definitions() -> list[dict]:
-    """Get all tool definitions in Claude API format."""
+    """Get all tool definitions in OpenAI function calling format."""
     return [t["definition"] for t in _tools.values()]
 
 
